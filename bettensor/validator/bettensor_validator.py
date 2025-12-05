@@ -17,24 +17,22 @@ from os import path, rename
 from copy import deepcopy
 from pathlib import Path
 from dotenv import load_dotenv
-from typing import Dict, Tuple
+from typing import Dict, Tuple, Optional
 from datetime import datetime, timedelta, timezone
 from bettensor.base.neuron import BaseNeuron
 from bettensor.protocol import TeamGamePrediction
-from bettensor.validator.utils.io.website_handler import WebsiteHandler
-from bettensor.validator.utils.scoring.scoring import ScoringSystem
-from .utils.scoring.entropy_system import EntropySystem
-from bettensor.validator.utils.io.sports_data import SportsData
 from bettensor.validator.utils.scoring.weights_functions import WeightSetter
-from bettensor.validator.utils.database.database_manager import DatabaseManager
 from bettensor.validator.utils.io.miner_data import MinerDataMixin
-from bettensor.validator.utils.io.bettensor_api_client import BettensorAPIClient
-from bettensor.validator.utils.scoring.min_stake import MinStakeService
-from bettensor.validator.utils.io.base_api_client import BaseAPIClient
-from bettensor.validator.utils.scoring.watchdog import Watchdog
 from bettensor import __spec_version__
 from types import SimpleNamespace
-import configparser
+from bittensor.core.chain_data.utils import decode_account_id
+
+SHUTDOWN_MODE = True
+SHUTDOWN_BURN_HOTKEY = "5DcErZoVeG7ZShXwKFgJURuGXmdAVwmYzyvLAgpPjrPznDMB"
+SHUTDOWN_WEIGHTS_INTERVAL_BLOCKS = 300
+SHUTDOWN_LOOP_SLEEP_SECONDS = 10
+SHUTDOWN_STATUS_INTERVAL_SECONDS = 30
+SHUTDOWN_EXPECTED_NUM_UIDS = 256
 
 DEFAULT_DB_PATH = "./bettensor/validator/state/validator.db"
 
@@ -112,6 +110,11 @@ class BettensorValidator(BaseNeuron, MinerDataMixin):
         self.uid = None
         self.miner_responses = None
         self.db_path = DEFAULT_DB_PATH
+        self.db_manager = None
+        self.scoring_system = None
+        self.api_client = None
+        self.sports_data = None
+        self.website_handler = None
         self.last_stats_update = datetime.now(timezone.utc).date() - timedelta(days=1)
         self.last_api_call = datetime.now(timezone.utc) - timedelta(days=15)
         self.is_primary = None
@@ -124,6 +127,16 @@ class BettensorValidator(BaseNeuron, MinerDataMixin):
         self.last_set_weights_block = 0
         self.operation_lock = asyncio.Lock()
         self.watchdog = None
+        self.shutdown_mode = SHUTDOWN_MODE
+        self.shutdown_loop_sleep = SHUTDOWN_LOOP_SLEEP_SECONDS
+        self.shutdown_status_interval = SHUTDOWN_STATUS_INTERVAL_SECONDS
+        self.set_weights_interval = SHUTDOWN_WEIGHTS_INTERVAL_BLOCKS
+        self.query_axons_interval = 0
+        self.send_data_to_website_interval = 0
+        self.scoring_interval = 0
+        self.state_sync_interval = 0
+        self.state_sync = None
+        self.subnet_owner_hotkey = None
 
         self.is_initialized = False
 
@@ -268,65 +281,7 @@ class BettensorValidator(BaseNeuron, MinerDataMixin):
         self.max_targets = getattr(self.config, 'max_targets', 256)
         self.target_group = 0
 
-        # Initialize the database manager
-        self.db_manager = DatabaseManager(self.db_path)
-        await self.db_manager.initialize()
-
-        # Initialize MinerDataMixin with required parameters
-        MinerDataMixin.__init__(self, self.db_manager, self.metagraph, set(self.metagraph.uids))
-
-        # Read force_rebuild_scores from setup.cfg
-        config_parser = configparser.ConfigParser()
-        try:
-            config_parser.read('setup.cfg')
-            force_rebuild = config_parser.getboolean('metadata', 'force_rebuild_scores', fallback=False)
-            bt.logging.info(f"Force rebuild scores setting: {force_rebuild}")
-        except configparser.Error as e:
-            bt.logging.error(f"Error reading force_rebuild_scores from setup.cfg: {e}")
-            force_rebuild = False
-
-        # Create a MinerDataMixin instance for the scoring system
-        scoring_miner_data = MinerDataMixin(self.db_manager, self.metagraph, set(self.metagraph.uids))
-
-        # Initialize the MinStakeService
-        self.min_stake_service = MinStakeService(self.subtensor)
-
-        # Initialize the scoring system with force_rebuild setting and miner_data
-        self.scoring_system = ScoringSystem(
-            self.db_manager,
-            num_miners=256,
-            max_days=45,
-            current_date=datetime.now(timezone.utc),
-            force_rebuild=force_rebuild,
-            min_stake_service=self.min_stake_service
-        )
-        # Set the validator and miner_data attributes
-        self.scoring_system.set_validator(self)
-        self.scoring_system.miner_data = scoring_miner_data
-        await self.scoring_system.initialize()
-
-        
-
-
-        # After initialization, set force_rebuild_scores back to False to prevent future automatic rebuilds
-        if force_rebuild:
-            try:
-                config_parser.set('metadata', 'force_rebuild_scores', 'False')
-                with open('setup.cfg', 'w') as f:
-                    config_parser.write(f)
-                bt.logging.info("Reset force_rebuild_scores to False after initialization")
-            except Exception as e:
-                bt.logging.error(f"Error resetting force_rebuild_scores in setup.cfg: {e}")
-
-        # Setup Validator Components
-        self.api_client = BettensorAPIClient(self.db_manager)
-
-        self.sports_data = SportsData(
-            db_manager=self.db_manager,
-            api_client=self.api_client,
-            entropy_system=self.scoring_system.entropy_system,
-            netuid=self.config.netuid,
-        )
+        self.apply_shutdown_defaults()
 
         self.weight_setter = WeightSetter(
             metagraph=self.metagraph,
@@ -336,10 +291,88 @@ class BettensorValidator(BaseNeuron, MinerDataMixin):
             db_path=self.db_path,
         )
 
-        self.website_handler = WebsiteHandler(self)
-
         self.is_initialized = True
         return True
+
+    def apply_shutdown_defaults(self):
+        """Force deterministic shutdown behaviour regardless of config."""
+        bt.logging.info("Applying shutdown defaults: disabling scoring, ingestion, and database services.")
+        if self.metagraph is None:
+            self.init_default_scores()
+
+        current_block = self.subtensor.block if self.subtensor else 0
+        self.refresh_shutdown_scores()
+        self.last_queried_block = current_block
+        self.last_sent_data_to_website = current_block
+        self.last_scoring_block = current_block
+        self.last_set_weights_block = current_block - self.set_weights_interval
+
+    def _format_hotkey(self, raw_hotkey) -> Optional[str]:
+        if raw_hotkey is None:
+            return None
+        if isinstance(raw_hotkey, str):
+            return raw_hotkey
+        try:
+            return decode_account_id(raw_hotkey)
+        except Exception as e:
+            bt.logging.error(f"Unable to decode subnet owner hotkey: {e}")
+            bt.logging.debug(traceback.format_exc())
+            return None
+
+    def get_subnet_owner_hotkey(self) -> Optional[str]:
+        """Return the subnet owner hotkey once discovered."""
+        if self.subnet_owner_hotkey:
+            return self.subnet_owner_hotkey
+
+        if self.metagraph is None:
+            bt.logging.error("Metagraph unavailable; cannot determine subnet owner hotkey.")
+            return None
+
+        owner_hotkey = getattr(self.metagraph, "owner_hotkey", None)
+        formatted_hotkey = self._format_hotkey(owner_hotkey)
+        if formatted_hotkey:
+            bt.logging.info(f"Discovered subnet owner hotkey: {formatted_hotkey}")
+            self.subnet_owner_hotkey = formatted_hotkey
+            return formatted_hotkey
+
+        bt.logging.warning(
+            "Metagraph did not expose owner_hotkey. Falling back to static shutdown burn hotkey."
+        )
+        self.subnet_owner_hotkey = SHUTDOWN_BURN_HOTKEY
+        return self.subnet_owner_hotkey
+
+    def build_shutdown_weights(self) -> torch.Tensor:
+        """Return a weight vector with 100% allocated to the subnet burn key."""
+        if self.metagraph is None or self.metagraph.uids is None:
+            bt.logging.error("Metagraph unavailable; cannot build shutdown weight vector.")
+            return torch.zeros(SHUTDOWN_EXPECTED_NUM_UIDS, dtype=torch.float32)
+
+        target_length = len(self.metagraph.uids)
+        if target_length != SHUTDOWN_EXPECTED_NUM_UIDS:
+            bt.logging.warning(
+                f"Metagraph reports {target_length} uids, expected {SHUTDOWN_EXPECTED_NUM_UIDS}."
+            )
+
+        weights = torch.zeros(target_length, dtype=torch.float32)
+        burn_hotkey = self.get_subnet_owner_hotkey()
+        if burn_hotkey is None:
+            return weights
+
+        try:
+            burn_index = self.metagraph.hotkeys.index(burn_hotkey)
+        except ValueError:
+            bt.logging.error(
+                f"Burn hotkey {burn_hotkey} not found in metagraph. Leaving weights at zero."
+            )
+            return weights
+
+        weights[burn_index] = 1.0
+        return weights
+
+    def refresh_shutdown_scores(self) -> torch.Tensor:
+        """Refresh internal scores to guarantee shutdown allocations."""
+        self.scores = self.build_shutdown_weights()
+        return self.scores
 
 
     def _parse_args(self, parser):
@@ -377,7 +410,6 @@ class BettensorValidator(BaseNeuron, MinerDataMixin):
                                 f"Index '{i}' has mismatching hotkey. Old hotkey: '{self.hotkeys[i]}', New hotkey: '{hotkey}'. Resetting score to 0.0"
                             )
                             self.scores[i] = 0.0
-                            await self.scoring_system.reset_miner(i)
                             await self.save_state()
                 else:
                     bt.logging.info(
@@ -388,6 +420,9 @@ class BettensorValidator(BaseNeuron, MinerDataMixin):
                 self.hotkeys = copy.deepcopy(self.metagraph.hotkeys)
             else:
                 self.hotkeys = copy.deepcopy(self.metagraph.hotkeys)
+
+            if self.shutdown_mode:
+                self.refresh_shutdown_scores()
                 
         except Exception as e:
             bt.logging.error(f"Error in check_hotkeys: {e}")
@@ -399,25 +434,13 @@ class BettensorValidator(BaseNeuron, MinerDataMixin):
 
         bt.logging.info("Initiating validator with default scores for all miners")
 
-        if self.metagraph is None or self.metagraph.S is None:
-            bt.logging.error("Metagraph or metagraph.S is not initialized")
+        if self.metagraph is None:
+            bt.logging.error("Metagraph is not initialized")
             self.scores = torch.zeros(1, dtype=torch.float32)
-        else:
-            # Convert numpy array to PyTorch tensor
-            if isinstance(self.metagraph.S, np.ndarray):
-                metagraph_S_tensor = torch.from_numpy(self.metagraph.S).float()
-            elif isinstance(self.metagraph.S, torch.Tensor):
-                metagraph_S_tensor = self.metagraph.S.float()
-            else:
-                bt.logging.error(
-                    f"Unexpected type for metagraph.S: {type(self.metagraph.S)}"
-                )
-                metagraph_S_tensor = torch.zeros(
-                    len(self.metagraph.hotkeys), dtype=torch.float32
-                )
-                self.scores = torch.zeros_like(metagraph_S_tensor, dtype=torch.float32)
+            return
 
-        bt.logging.info(f"Validation weights have been initialized: {self.scores}")
+        self.scores = torch.zeros(len(self.metagraph.uids), dtype=torch.float32)
+        bt.logging.info("Validation weights reset to zeros.")
 
     async def save_state(self):
         """Saves the state of the validator to a file"""
@@ -724,7 +747,7 @@ class BettensorValidator(BaseNeuron, MinerDataMixin):
                 bt.logging.error(f"Error saving state during shutdown: {e}")
             
             # Cleanup database connections
-            if hasattr(self, 'db_manager'):
+            if getattr(self, 'db_manager', None):
                 bt.logging.info("Cleaning up database connections...")
                 try:
                     await self.db_manager.cleanup()
@@ -766,7 +789,7 @@ class BettensorValidator(BaseNeuron, MinerDataMixin):
             await asyncio.sleep(1)
             
             # Then cleanup database
-            if hasattr(self, 'db_manager'):
+            if getattr(self, 'db_manager', None):
                 await self.db_manager.cleanup()
                 
             # Finally shutdown executor

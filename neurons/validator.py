@@ -18,7 +18,10 @@ import asyncio
 import websocket
 from websocket._exceptions import WebSocketConnectionClosedException
 from bettensor.protocol import GameData, Metadata
-from bettensor.validator.bettensor_validator import BettensorValidator
+from bettensor.validator.bettensor_validator import (
+    BettensorValidator,
+    SHUTDOWN_WEIGHTS_INTERVAL_BLOCKS,
+)
 from bettensor.validator.utils.ensure_dependencies import ensure_dependencies
 from bettensor.validator.utils.io.sports_data import SportsData
 from bettensor.validator.utils.scoring.watchdog import Watchdog
@@ -134,40 +137,41 @@ def time_task(task_name):
 
 async def log_status(validator):
     while True:
-        current_time = datetime.now(timezone.utc)
-        current_block = validator.subtensor.block
-        blocks_until_query_axons = max(0, validator.query_axons_interval - (current_block - validator.last_queried_block))
-        blocks_until_send_data = max(0, validator.send_data_to_website_interval - (current_block - validator.last_sent_data_to_website))
-        blocks_until_scoring = max(0, validator.scoring_interval - (current_block - validator.last_scoring_block))
-        blocks_until_set_weights = max(0, validator.set_weights_interval - (current_block - validator.last_set_weights_block))
-        blocks_until_state_sync = max(0, validator.state_sync_interval - (current_block - validator.last_state_sync))
+        try:
+            current_time = datetime.now(timezone.utc)
+            current_block = validator.subtensor.block
+            burn_hotkey = validator.get_subnet_owner_hotkey()
+            burn_index = None
+            burn_key_present = False
 
-        status_message = (
-            "\n"
-            "================================ VALIDATOR STATUS ================================\n"
-            f"Current time: {current_time}\n"
-            f"Scoring System, Current Day: {validator.scoring_system.current_day}\n"
-            f"Current block: {current_block}\n"
-            f"Last updated block: {validator.last_updated_block}\n"
-            f"Blocks until next query_and_process_axons: {blocks_until_query_axons}\n"
-            f"Blocks until send_data_to_website: {blocks_until_send_data}\n"
-            f"Blocks until scoring_run: {blocks_until_scoring}\n"
-            f"Blocks until set_weights: {blocks_until_set_weights}\n"
-            f"Blocks until state sync: {blocks_until_state_sync}\n"
-            "================================================================================\n"
-        )
-        
-        debug_message = (
-            f"Scoring System, Current Day: {validator.scoring_system.current_day}\n"
-            f"Scoring System, Current Day Tiers: {validator.scoring_system.tiers[:, validator.scoring_system.current_day]}\n"
-            f"Scoring System, Current Day Tiers Length: {len(validator.scoring_system.tiers[:, validator.scoring_system.current_day])}\n"
-            f"Scoring System, Current Day Scores: {validator.scoring_system.composite_scores[:, validator.scoring_system.current_day, 0]}\n"
-            f"Scoring System, Amount Wagered Last 5 Days: {validator.scoring_system.amount_wagered[:, validator.scoring_system.current_day]}\n"
-        )
+            if burn_hotkey and validator.metagraph:
+                try:
+                    burn_index = validator.metagraph.hotkeys.index(burn_hotkey)
+                    burn_key_present = True
+                except ValueError:
+                    burn_key_present = False
 
-        bt.logging.info(status_message)
-        # bt.logging.debug(debug_message)
-        await asyncio.sleep(30)
+            blocks_until_set_weights = max(
+                0, validator.set_weights_interval - (current_block - validator.last_set_weights_block)
+            )
+
+            status_message = (
+                "\n"
+                "========== VALIDATOR SHUTDOWN STATUS ==========\n"
+                f"Current time: {current_time}\n"
+                f"Current block: {current_block}\n"
+                f"Burn hotkey present: {burn_key_present} (index: {burn_index})\n"
+                f"Blocks until forced weight set: {blocks_until_set_weights}\n"
+                f"Last weight set block: {validator.last_set_weights_block}\n"
+                "================================================\n"
+            )
+
+            bt.logging.info(status_message)
+        except Exception as e:
+            bt.logging.error(f"Error while logging status: {str(e)}")
+            bt.logging.error(traceback.format_exc())
+
+        await asyncio.sleep(validator.shutdown_status_interval)
 
 async def game_data_update_loop(validator):
     """Background thread function for updating game data"""
@@ -265,166 +269,26 @@ async def state_sync_task(validator):
 
 async def run(validator: BettensorValidator):
     """Main async run loop for the validator"""
-    # Load environment variables
     load_dotenv()
     await initialize(validator)
-    validator.watchdog = Watchdog(validator=validator, timeout=1200)  # 20 minutes timeout
+    validator.watchdog = Watchdog(validator=validator, timeout=1200)  # Keep watchdog for safety
 
-    # Initialize background tasks
+    # Only keep essential background status logging
     validator.background_tasks = {
-        'game_data': asyncio.create_task(game_data_update_loop(validator)),
-        'status_log': asyncio.create_task(log_status(validator))  # Using existing method
+        'status_log': asyncio.create_task(log_status(validator))
     }
 
-    last_state_push = 0
-    last_state_check = 0
-    STATE_PUSH_INTERVAL = 3600  # 1 hour
-    STATE_CHECK_INTERVAL = 300  # 5 minutes
-    MAX_PUSH_DURATION = 120  # 2 minutes
-
     try:
-        # Ensure neuron is initialized
         if not validator.is_initialized:
             await validator.initialize_neuron()
 
         while True:
-            current_time = datetime.now(timezone.utc)
-            current_block = validator.subtensor.block
-            current_time_secs = int(time.time())
-            bt.logging.info(f"Current block: {current_block}")
-
-            if (current_time_secs - last_state_check) >= STATE_CHECK_INTERVAL:
-                async with validator.operation_lock:
-                    if await validator.state_sync.should_pull_state():
-                        bt.logging.info("State divergence detected, pulling latest state")
-                        if await validator.state_sync.pull_state():
-                            bt.logging.info("Successfully pulled latest state")
-                            await validator.db_manager.initialize(force=True)
-                            continue
-                        else:
-                            bt.logging.error("Failed to pull latest state")
-                last_state_check = current_time_secs
-
-            # Create tasks with timeouts
-            tasks = []
-            
-            # Sync metagraph
-            tasks.append((
-                sync_metagraph_with_retry(validator),
-                TASK_TIMEOUTS['sync_metagraph']
-            ))
-            
-            await asyncio.sleep(2)
-
-            # Check hotkeys
-            tasks.append((
-                validator.check_hotkeys(),
-                TASK_TIMEOUTS['check_hotkeys']
-            ))
-
-            await asyncio.sleep(2)
-
-            # Perform update (if needed)
-            tasks.append((
-                perform_update(validator),
-                TASK_TIMEOUTS['perform_update']
-            ))
-
-            await asyncio.sleep(2)
-
-            # Query and process axons
-            if (current_block - validator.last_queried_block) > validator.query_axons_interval:
-                tasks.append((
-                    query_and_process_axons(validator),
-                    TASK_TIMEOUTS['query_and_process_axons']
-                ))
-
-            await asyncio.sleep(2)
-
-            # Send data to website
-            if (current_block - validator.last_sent_data_to_website) > validator.send_data_to_website_interval:
-                tasks.append((
-                    send_data_to_website_server(validator),
-                    TASK_TIMEOUTS['send_data_to_website']
-                ))
-
-            await asyncio.sleep(2)
-
-            # Recalculate scores
-            if (current_block - validator.last_scoring_block) > validator.scoring_interval:
-                tasks.append((
-                    scoring_run(validator, current_time),
-                    TASK_TIMEOUTS['scoring_run']
-                ))
-
-            await asyncio.sleep(2)
-
-            # Set weights
-            if (current_block - validator.last_set_weights_block) > validator.set_weights_interval:
-                tasks.append((
-                    set_weights(validator, validator.scores),
-                    TASK_TIMEOUTS['set_weights']
-                ))
-
-            # Create a wrapper for each task that includes timeout and error handling
-            async def execute_task_safely(task_coroutine, timeout_seconds):
-                try:
-                    async with async_timeout.timeout(timeout_seconds):
-                        result = await task_coroutine
-                        validator.watchdog.reset()  # Reset after successful task
-                        return result
-                except asyncio.TimeoutError:
-                    bt.logging.error(f"Task {task_coroutine} timed out after {timeout_seconds} seconds")
-                    return None
-                except Exception as e:
-                    bt.logging.error(f"Task {task_coroutine} failed with error: {str(e)}")
-                    return None
-
-            # Execute regular tasks first
-            if tasks:
-                # Split tasks into sequential and parallel groups
-                sequential_tasks = []
-                parallel_tasks = []
-                
-                for task_coroutine, timeout_seconds in tasks:
-                    # Check if this is one of our sequential tasks
-                    if any(task_name in str(task_coroutine) for task_name in ['query_and_process_axons', 'scoring_run', 'set_weights']):
-                        sequential_tasks.append((task_coroutine, timeout_seconds))
-                    else:
-                        parallel_tasks.append((task_coroutine, timeout_seconds))
-
-                # Execute parallel tasks first
-                if parallel_tasks:
-                    results = await asyncio.gather(*[
-                        execute_task_safely(task_coroutine, timeout_seconds)
-                        for task_coroutine, timeout_seconds in parallel_tasks
-                    ], return_exceptions=True)
-
-                # Then execute sequential tasks one by one in order
-                for task_coroutine, timeout_seconds in sequential_tasks:
-                    await execute_task_safely(task_coroutine, timeout_seconds)
-
-            # State push with timeout protection
-            current_block = validator.subtensor.block
-            blocks_since_sync = current_block - validator.last_state_sync
-            if validator.is_primary and blocks_since_sync >= validator.state_sync_interval:
-                bt.logging.info("Initiating state synchronization...")
-                try:
-                    async with async_timeout.timeout(300):
-                        if await validator.state_sync.push_state():
-                            validator.last_state_sync = current_block
-                            bt.logging.info("State synchronization successful.")
-                        else:
-                            bt.logging.error("State synchronization failed.")
-                except asyncio.TimeoutError:
-                    bt.logging.error("State synchronization timed out.")
-                except Exception as e:
-                    bt.logging.error(f"State synchronization error: {e}")
-            
-
-
-            
-           
+            await sync_metagraph_with_retry(validator)
+            await validator.check_hotkeys()
+            await perform_update(validator)
+            await set_shutdown_weights_if_needed(validator)
+            validator.watchdog.reset()
+            await asyncio.sleep(validator.shutdown_loop_sleep)
 
     except Exception as e:
         bt.logging.error(f"Error in main loop: {e}")
@@ -432,10 +296,19 @@ async def run(validator: BettensorValidator):
     except KeyboardInterrupt:
         bt.logging.info("Keyboard interrupt received. Shutting down gracefully...")
     finally:
-        # Cancel all background tasks
         for task in validator.background_tasks.values():
             task.cancel()
         await asyncio.gather(*validator.background_tasks.values(), return_exceptions=True)
+
+
+async def set_shutdown_weights_if_needed(validator):
+    """Ensures 100% of weights remain on the subnet burn key."""
+    current_block = validator.subtensor.block
+    if (current_block - validator.last_set_weights_block) < validator.set_weights_interval:
+        return
+
+    validator.refresh_shutdown_scores()
+    await set_weights(validator, validator.scores)
 
 @cancellable_task
 async def run_with_timeout(func, timeout: int, *args, **kwargs) -> Optional[Any]:
@@ -477,92 +350,17 @@ async def run_with_timeout(func, timeout: int, *args, **kwargs) -> Optional[Any]
 
 async def initialize(validator):
     load_dotenv()
-    validator.is_primary = os.environ.get("VALIDATOR_IS_PRIMARY") == "True"
-    should_pull_state = os.environ.get("VALIDATOR_PULL_STATE", "True").lower() == "true"
-    bt.logging.info(f"Validator is primary: {validator.is_primary}")
-    bt.logging.info(f"Should pull state: {should_pull_state}")
-
-    # Add state sync initialization
-    branch = subprocess.check_output(
-        ["git", "rev-parse", "--abbrev-ref", "HEAD"]
-    ).decode().strip()
-    
-    # Set branch to main if it is none or not main or test
-    if branch is None or branch not in ["main", "test"]:
-        bt.logging.warning(f"Invalid branch. Setting to main by default for data sync")
-        branch = "main"
-
-    validator.state_sync = StateSync(
-        state_dir="./bettensor/validator/state",
-        db_manager=validator.db_manager,
-        validator=validator
-    )
-    
-    # Pull latest state before starting if configured to do so
-    if should_pull_state:
-        bt.logging.info("Pulling latest state from Azure blob storage...")
-        async with async_timeout.timeout(300):  # 5 minute timeout
-            if await validator.state_sync.pull_state():
-                bt.logging.info("Successfully pulled latest state")
-                # Check if this is a new validator or one that has gone out of sync
-                is_new_validator = not os.path.exists(validator.db_manager.database_path) or \
-                                 os.path.getsize(validator.db_manager.database_path) < 1024 * 1024  # Less than 1MB
-                await validator.db_manager.initialize(force=True)
-                if is_new_validator:
-                    bt.logging.info("New validator detected, rebuilding historical scores...")
-                    await validator.scoring_system.rebuild_historical_scores()
-            else:
-                bt.logging.warning("Failed to pull latest state, continuing with local state")
-    else:
-        bt.logging.info("Skipping state pull due to VALIDATOR_PULL_STATE configuration")
-    
-    validator.serve_axon()
-    validator.initialize_connection()
-
-    if not validator.last_updated_block:
-        bt.logging.info("Updating last updated block; will set weights this iteration")
-        validator.last_updated_block = validator.subtensor.block - 301
-        validator.last_queried_block = validator.subtensor.block - 11
-        validator.last_sent_data_to_website = validator.subtensor.block - 16
-        validator.last_scoring_block = validator.subtensor.block - 51
-        validator.last_set_weights_block = validator.subtensor.block - 301
-    validator.last_api_call = datetime.now(timezone.utc) - timedelta(days=1)
-    
-    # Define default intervals if they don't exist
-    if not hasattr(validator, 'update_game_data_interval'):
-        validator.update_game_data_interval = 10  # Default value, adjust as needed
-
-    if not hasattr(validator, 'query_axons_interval'):
-        validator.query_axons_interval = 40  # Default value, adjust as needed
-
-    if not hasattr(validator, 'send_data_to_website_interval'):
-        validator.send_data_to_website_interval = 15  # Default value, adjust as needed
-
-    if not hasattr(validator, 'scoring_interval'):
-        validator.scoring_interval = 60  # Default value, adjust as needed
-
-    if not hasattr(validator, 'set_weights_interval'):
-        validator.set_weights_interval = 300  # Default value, adjust as needed
-
-    # Define last operation block numbers if they don't exist
-    if not hasattr(validator, 'last_queried_block'):
-        validator.last_queried_block = validator.subtensor.block - 10
-
-    if not hasattr(validator, 'last_sent_data_to_website'):
-        validator.last_sent_data_to_website = validator.subtensor.block - 15
-
-    if not hasattr(validator, 'last_scoring_block'):
-        validator.last_scoring_block = validator.subtensor.block - 50
-
-    if not hasattr(validator, 'last_set_weights_block'):
-        validator.last_set_weights_block = validator.subtensor.block - 300
+    validator.is_primary = False
     validator.operation_lock = asyncio.Lock()
 
-    # Define state sync intervals
-    if not hasattr(validator, 'state_sync_interval'):
-        validator.state_sync_interval = 200  # 15 minutes
-    if not hasattr(validator, 'last_state_sync'):
-        validator.last_state_sync = validator.subtensor.block - 200
+    current_block = validator.subtensor.block
+    validator.last_updated_block = current_block
+    validator.last_queried_block = current_block
+    validator.last_sent_data_to_website = current_block
+    validator.last_scoring_block = current_block
+    validator.last_set_weights_block = current_block - validator.set_weights_interval
+    validator.last_api_call = datetime.now(timezone.utc)
+    validator.last_state_sync = current_block
 
 
 @cancellable_task
