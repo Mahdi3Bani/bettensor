@@ -81,8 +81,8 @@ class WeightSetter:
                 weights = weights[:len(self.metagraph.uids)]
             
 
-            weights_subtensor = bt.subtensor(network=self.neuron_config.network)
-            
+            weights_subtensor = self.subtensor
+
             #ensure subtensor is connected
             if weights_subtensor is None:
                 bt.logging.error("Subtensor is not connected, attempting to reconnect...")
